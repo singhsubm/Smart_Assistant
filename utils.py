@@ -1,16 +1,30 @@
-import fitz  # PyMuPDF
+"""Document extraction helpers that retain page-level provenance."""
 
-def extract_text_from_pdf(file):
-    doc = fitz.open(stream=file.read(), filetype="pdf")
-    text = ""
-    for page in doc:
-        text += page.get_text()
-    return text
+from __future__ import annotations
 
-def extract_text(file):
-    if file.name.endswith(".pdf"):
-        return extract_text_from_pdf(file)
-    elif file.name.endswith(".txt"):
-        return file.read().decode("utf-8")
-    else:
-        return None
+from pathlib import Path
+
+
+def extract_pages(file_bytes: bytes, filename: str) -> list[tuple[int, str]]:
+    """Return non-empty (one-based page number, text) pairs from PDF or TXT."""
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".txt":
+        text = file_bytes.decode("utf-8-sig")
+        return [(1, text)] if text.strip() else []
+    if suffix != ".pdf":
+        raise ValueError("Only PDF and TXT documents are supported")
+
+    try:
+        import fitz
+    except ImportError as error:
+        raise RuntimeError(
+            "PDF extraction requires PyMuPDF; install requirements.txt"
+        ) from error
+
+    pages: list[tuple[int, str]] = []
+    with fitz.open(stream=file_bytes, filetype="pdf") as document:
+        for index, page in enumerate(document, start=1):
+            text = page.get_text("text") or ""
+            if text.strip():
+                pages.append((index, text))
+    return pages

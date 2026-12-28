@@ -1,50 +1,106 @@
-from transformers import pipeline
-import torch
-import re
-import textwrap
+"""Lazy-loaded local summarization and evidence-first extractive QA."""
 
-# Detect device
-device = 0 if torch.cuda.is_available() else -1
-print("✅ Using", "GPU" if device == 0 else "CPU")
+from __future__ import annotations
 
-# Load models
-summarizer = pipeline("summarization", model="Falconsai/text_summarization", device=device)
-qa_model = pipeline("question-answering", model="deepset/roberta-base-squad2", device=device)
+from functools import lru_cache
 
-# Summarize
-def summarize(text, max_chunk=500):
-    chunks = textwrap.wrap(text, max_chunk)
-    summary = ""
+from document_pipeline import chunk_pages, rank_chunks
+
+
+@lru_cache(maxsize=1)
+def _load_models():
+    """Load Hugging Face pipelines only when the first model operation is requested."""
+    import torch
+    from transformers import pipeline
+
+    device = 0 if torch.cuda.is_available() else -1
+    summarizer = pipeline(
+        "summarization", model="Falconsai/text_summarization", device=device
+    )
+    qa_model = pipeline(
+        "question-answering", model="deepset/roberta-base-squad2", device=device
+    )
+    return summarizer, qa_model
+
+
+def summarize_pages(pages: list[tuple[int, str]], *, max_words: int = 220) -> str:
+    """Summarize every extracted page in bounded chunks; skip empty documents."""
+    chunks = chunk_pages(pages, max_words=max_words, overlap_words=25)
+    if not chunks:
+        return "No extractable text was found in this document."
+
+    summarizer, _ = _load_models()
+    summaries = []
     for chunk in chunks:
-        try:
-            result = summarizer(chunk, max_length=100, min_length=30, do_sample=False)
-            summary += result[0]['summary_text'] + "\n"
-        except Exception as e:
-            print("Summarization error:", e)
-    return summary.strip()
+        result = summarizer(
+            chunk.text,
+            max_length=120,
+            min_length=20,
+            do_sample=False,
+            truncation=True,
+        )
+        if result and result[0].get("summary_text", "").strip():
+            summaries.append(
+                f"[Page {chunk.page_number}] {result[0]['summary_text'].strip()}"
+            )
+    return "\n\n".join(summaries) or "The summarizer returned no text."
 
-# Answer Question from best paragraph
-def answer_question(context, question):
-    try:
-        paragraphs = re.split(r'\n\s*\n', context)
-        best_answer = ""
-        best_score = 0
 
-        for para in paragraphs:
-            if len(para.strip()) < 50:
-                continue
-            result = qa_model(question=question, context=para)
-            answer = result.get("answer", "").strip()
-            score = result.get("score", 0)
+def answer_question(
+    pages: list[tuple[int, str]],
+    question: str,
+    *,
+    top_k: int = 5,
+    min_model_score: float = 0.35,
+) -> dict:
+    """Answer from retrieved chunks and return the source snippets used."""
+    if not question.strip():
+        raise ValueError("Please enter a question")
 
-            if score > best_score and answer.lower() not in ["", ".", "unknown"]:
-                best_answer = answer
-                best_score = score
+    chunks = chunk_pages(pages)
+    ranked = rank_chunks(question, chunks, top_k=top_k)
+    if not ranked:
+        return {
+            "answer": "I could not find relevant text in the document.",
+            "model_score": None,
+            "sources": [],
+            "abstained": True,
+        }
 
-        if best_score > 0.4:
-            return best_answer
-        else:
-            return "❌ No relevant answer found in the document."
-    except Exception as e:
-        print("QA error:", e)
-        return "⚠️ Could not process the question properly."
+    _, qa_model = _load_models()
+    candidates = []
+    for chunk, retrieval_score in ranked:
+        result = qa_model(question=question, context=chunk.text)
+        answer = (result.get("answer") or "").strip()
+        model_score = float(result.get("score", 0.0))
+        if answer and answer.lower() not in {"unknown", "none"}:
+            candidates.append((model_score, retrieval_score, answer, chunk))
+
+    if not candidates:
+        return {
+            "answer": "I could not extract a supported answer from the retrieved passages.",
+            "model_score": None,
+            "sources": [
+                {"page": chunk.page_number, "snippet": chunk.text}
+                for chunk, _ in ranked
+            ],
+            "abstained": True,
+        }
+
+    model_score, _, answer, best_chunk = max(
+        candidates, key=lambda item: (item[0], item[1])
+    )
+    abstained = model_score < min_model_score
+    return {
+        "answer": (
+            "The retrieved evidence was not strong enough to answer confidently."
+            if abstained else answer
+        ),
+        "model_score": round(model_score, 6),
+        "sources": [{
+            "page": best_chunk.page_number,
+            "snippet": best_chunk.text,
+            "chunk_id": best_chunk.chunk_id,
+        }],
+        "abstained": abstained,
+    }
